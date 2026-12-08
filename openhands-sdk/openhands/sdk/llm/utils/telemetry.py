@@ -6,7 +6,9 @@ import traceback
 import uuid
 import warnings
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, ClassVar, Self
 
 from litellm.cost_calculator import completion_cost as litellm_completion_cost
@@ -31,6 +33,28 @@ from openhands.sdk.utils.redact import is_secret_key, redact_text_secrets, sanit
 
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class _Request:
+    """One LLM request in flight: what the response or error needs from it."""
+
+    started_at: float
+    context: dict[str, Any]
+    span: Any = None
+    span_cm: Any = None
+
+
+# The request in flight lives in the execution context (a thread or an asyncio
+# task) and not on the Telemetry object, because one LLM serves concurrent
+# requests: for example a title generation that runs while the agent takes a
+# step. On a shared object the second request would end the first request's
+# span from the wrong context and lose its output and cost. The mapping is
+# replaced and never changed, so a copied context (``asyncio.to_thread``, a new
+# task) cannot change the requests of the context it was copied from.
+_REQUESTS: ContextVar[Mapping[int, _Request]] = ContextVar(
+    "openhands_llm_requests", default=MappingProxyType({})
+)
 
 
 def _reported_cost(value: object) -> float | None:
@@ -185,15 +209,11 @@ class Telemetry(BaseModel):
     metrics: Metrics = Field(..., description="Metrics collector instance")
 
     # --- Runtime fields (not serialized) ---
-    _req_start: float = PrivateAttr(default=0.0)
-    _req_ctx: dict[str, Any] = PrivateAttr(default_factory=dict)
     _last_latency: float = PrivateAttr(default=0.0)
     _log_completions_callback: Callable[[str, str], None] | None = PrivateAttr(
         default=None
     )
     _stats_update_callback: Callable[[], None] | None = PrivateAttr(default=None)
-    _span_cm: Any = PrivateAttr(default=None)
-    _span: Any = PrivateAttr(default=None)
 
     model_config: ClassVar[ConfigDict] = ConfigDict(
         extra="forbid", arbitrary_types_allowed=True
@@ -260,13 +280,37 @@ class Telemetry(BaseModel):
             if update is not None
             else None
         )
-        copied = super().model_copy(update=normalized, deep=deep)
-        # Each copy owns its request span, even while the original is active.
-        copied._span = None
-        copied._span_cm = None
-        copied._req_ctx = {}
-        copied._req_start = 0.0
-        return copied
+        # A copy is another object, so it has its own request in flight
+        # (see ``_REQUESTS``), even while the original is active.
+        return super().model_copy(update=normalized, deep=deep)
+
+    # ---------- Request in flight ----------
+    @property
+    def _req_start(self) -> float:
+        request = self._current_request()
+        return request.started_at if request is not None else 0.0
+
+    @property
+    def _req_ctx(self) -> dict[str, Any]:
+        request = self._current_request()
+        return request.context if request is not None else {}
+
+    # Keyed by identity: the key must not join equality, which compares the
+    # private attributes of two Telemetry objects. on_request replaces the entry
+    # of the context, so a reused id never finds the request of a dead object.
+    def _current_request(self) -> _Request | None:
+        return _REQUESTS.get().get(id(self))
+
+    def _store_request(self, request: _Request) -> None:
+        requests = {**_REQUESTS.get(), id(self): request}
+        _REQUESTS.set(MappingProxyType(requests))
+
+    def _drop_request(self) -> None:
+        requests = _REQUESTS.get()
+        if id(self) not in requests:
+            return
+        kept = {key: value for key, value in requests.items() if key != id(self)}
+        _REQUESTS.set(MappingProxyType(kept))
 
     # ---------- Lifecycle ----------
     def set_log_completions_callback(
@@ -299,12 +343,17 @@ class Telemetry(BaseModel):
             logger.exception("Stats update callback failed", exc_info=True)
 
     def on_request(self, telemetry_ctx: dict | None) -> None:
-        self._req_start = time.time()
-        self._req_ctx = _redact_request_credentials(telemetry_ctx or {})
+        # A retry re-enters on_request: end the span of the failed attempt.
+        self._close_span()
+        request = _Request(
+            started_at=time.time(),
+            context=_redact_request_credentials(telemetry_ctx or {}),
+        )
+        self._store_request(request)
         # Span lifecycle and content annotation are controlled by whether an OTel
         # exporter is configured (see openhands.sdk.observability), independently
         # of completion_logging_enabled.
-        self._open_span()
+        self._open_span(request)
         self._annotate_span_messages("input", lambda: _request_messages(self._req_ctx))
 
     def on_response(
@@ -347,6 +396,7 @@ class Telemetry(BaseModel):
         self._annotate_span_messages("output", lambda: _response_messages(resp))
         self._annotate_span(cost, usage)
         self._close_span()
+        self._drop_request()
 
         # 6) notify about stats update
         self.notify_stats_update()
@@ -354,11 +404,16 @@ class Telemetry(BaseModel):
         return self.metrics.deep_copy()
 
     def on_error(self, _err: BaseException) -> None:
-        # Best-effort logging for failed requests (so we can debug malformed
-        # request payloads, e.g. orphaned Responses reasoning items).
         self._last_latency = time.time() - (self._req_start or time.time())
         self._close_span(_err)
+        try:
+            self._log_error(_err)
+        finally:
+            self._drop_request()
 
+    def _log_error(self, _err: BaseException) -> None:
+        # Best-effort logging for failed requests (so we can debug malformed
+        # request payloads, e.g. orphaned Responses reasoning items).
         if not self.completion_logging_enabled:
             return
         if not self.log_dir and not self._log_completions_callback:
@@ -419,22 +474,25 @@ class Telemetry(BaseModel):
     # These bracket one LLM call: ``on_request`` -> transport -> ``on_response``
     # all run inside a single retry attempt, so the span is current while
     # litellm executes and still open when the cost is known.
-    def _open_span(self) -> None:
-        self._close_span()  # a retry re-enters on_request; never leak the old one
+    def _open_span(self, request: _Request) -> None:
         try:
             # Imported lazily: openhands.sdk.observability pulls in
             # openhands.sdk.event, which imports this module.
             from openhands.sdk.observability.laminar import llm_call_span
 
             cm = llm_call_span(f"llm.{self.model_name}")
-            self._span = cm.__enter__()
-            self._span_cm = cm
+            request.span = cm.__enter__()
+            request.span_cm = cm
         except Exception:
             logger.debug("Failed to open LLM span", exc_info=True)
-            self._span = self._span_cm = None
+            request.span = request.span_cm = None
+
+    def _current_span(self) -> Any:
+        request = self._current_request()
+        return request.span if request is not None else None
 
     def _annotate_span(self, cost: float | None, usage: UsageSnapshot | None) -> None:
-        span = self._span
+        span = self._current_span()
         if span is None:
             return
         try:
@@ -465,7 +523,7 @@ class Telemetry(BaseModel):
     def _annotate_span_messages(
         self, direction: str, messages: Callable[[], list[Any]]
     ) -> None:
-        span = self._span
+        span = self._current_span()
         if span is None:
             return
         try:
@@ -479,9 +537,10 @@ class Telemetry(BaseModel):
             logger.debug("Failed to annotate LLM span messages", exc_info=True)
 
     def _close_span(self, err: BaseException | None = None) -> None:
-        cm, self._span_cm, self._span = self._span_cm, None, None
-        if cm is None:
+        request = self._current_request()
+        if request is None or request.span_cm is None:
             return
+        cm, request.span_cm, request.span = request.span_cm, None, None
         try:
             if err is not None:
                 cm.__exit__(type(err), err, err.__traceback__)
