@@ -76,6 +76,41 @@ class ExecuteToolTestTool(
         ]
 
 
+# Module level, not local to a test: a local ToolDefinition subclass stays in
+# the subclass registry and breaks JSON schema generation in later tests.
+class ContextAwareExecutor(
+    ToolExecutor[ExecuteToolTestAction, ExecuteToolTestObservation]
+):
+    """Executor that reports the conversation it receives."""
+
+    def __call__(
+        self,
+        action: ExecuteToolTestAction,
+        conversation: "LocalConversation | None" = None,
+    ) -> ExecuteToolTestObservation:
+        conv_id = str(conversation.id) if conversation else "no_conversation"
+        return ExecuteToolTestObservation.from_text(
+            f"conv_id: {conv_id}", result=f"context_{action.value}"
+        )
+
+
+class ContextAwareTool(
+    ToolDefinition[ExecuteToolTestAction, ExecuteToolTestObservation]
+):
+    """Test tool whose executor needs the conversation."""
+
+    @classmethod
+    def create(cls, conv_state=None, **params):
+        return [
+            cls(
+                description="Context-aware test tool",
+                action_type=ExecuteToolTestAction,
+                observation_type=ExecuteToolTestObservation,
+                executor=ContextAwareExecutor(),
+            )
+        ]
+
+
 @pytest.fixture(autouse=True)
 def _tool_registry_snapshot():
     registry_snapshot = dict(tool_registry._REG)
@@ -219,37 +254,6 @@ def test_execute_tool_multiple_calls():
 
 def test_execute_tool_with_conversation_context():
     """Test that execute_tool passes conversation context to the executor."""
-
-    class ContextAwareExecutor(
-        ToolExecutor[ExecuteToolTestAction, ExecuteToolTestObservation]
-    ):
-        """Executor that uses conversation context."""
-
-        def __call__(
-            self,
-            action: ExecuteToolTestAction,
-            conversation: "LocalConversation | None" = None,
-        ) -> ExecuteToolTestObservation:
-            # Verify conversation is passed
-            conv_id = str(conversation.id) if conversation else "no_conversation"
-            return ExecuteToolTestObservation.from_text(
-                f"conv_id: {conv_id}", result=f"context_{action.value}"
-            )
-
-    class ContextAwareTool(
-        ToolDefinition[ExecuteToolTestAction, ExecuteToolTestObservation]
-    ):
-        @classmethod
-        def create(cls, conv_state=None, **params):
-            return [
-                cls(
-                    description="Context-aware test tool",
-                    action_type=ExecuteToolTestAction,
-                    observation_type=ExecuteToolTestObservation,
-                    executor=ContextAwareExecutor(),
-                )
-            ]
-
     register_tool_public("context_aware", ContextAwareTool)
 
     agent = ExecuteToolDummyAgent(tools=[Tool(name="context_aware", params={})])
