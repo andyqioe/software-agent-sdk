@@ -1,6 +1,7 @@
 import contextlib
+import threading
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
@@ -17,6 +18,7 @@ from openhands.sdk.event.types import EventID
 from openhands.sdk.llm.llm import LLM
 from openhands.sdk.llm.message import Message
 from openhands.sdk.observability.laminar import (
+    ObservabilityRootScope,
     RootSpan,
     default_observability_span_name_from_env,
     end_root_span,
@@ -154,6 +156,11 @@ class BaseConversation(ABC):
         # is called from a different asyncio task or thread than the one
         # that constructed the conversation.
         self._observability_root_span: RootSpan | None = None
+        # Set only with ``ObservabilityRootScope.TURN``: starts the root span of
+        # one turn. ``observability_turn`` opens and closes turns through it.
+        self._observability_turn_start: Callable[[], RootSpan | None] | None = None
+        self._observability_turn_lock = threading.Lock()
+        self._observability_turn_first_event = 0
 
     @property
     def cleanup_initiated(self) -> bool:
@@ -179,6 +186,7 @@ class BaseConversation(ABC):
         tags: list[str] | None = None,
         conversation_tags: Mapping[str, str] | None = None,
         parent_span_context: str | None = None,
+        root_scope: ObservabilityRootScope = ObservabilityRootScope.CONVERSATION,
     ) -> None:
         """Start a per-conversation observability root span.
 
@@ -189,10 +197,15 @@ class BaseConversation(ABC):
             metadata: Optional trace-level metadata to attach to observability backends
             tags: Optional span tags to attach to the conversation root span
             conversation_tags: Optional conversation tags to add as root span attributes
+            root_scope: ``CONVERSATION`` starts the root span now. ``TURN`` starts
+                one root span per turn instead; see ``observability_turn``.
         """
         if not should_enable_observability():
             return
-        if self._observability_root_span is not None:
+        if (
+            self._observability_root_span is not None
+            or self._observability_turn_start is not None
+        ):
             # Idempotent: never start two roots for one conversation.
             return
         default_span_name = default_observability_span_name_from_env()
@@ -204,27 +217,91 @@ class BaseConversation(ABC):
         tag_attributes = _conversation_tag_attributes(conversation_tags)
         if tag_attributes:
             attributes.update(tag_attributes)
-        self._observability_root_span = start_root_span(
-            "conversation",
-            session_id=session_id,
-            user_id=user_id,
-            metadata=metadata,
-            tags=tags,
-            attributes=attributes,
-            parent_span_context=parent_span_context
-            or observability_parent_span_context_from_env(),
+        parent_span_context = (
+            parent_span_context or observability_parent_span_context_from_env()
         )
-        if span_name != "conversation":
-            start_child_span(self._observability_root_span, span_name, tags=tags)
+
+        def start_root() -> RootSpan | None:
+            root = start_root_span(
+                "conversation",
+                session_id=session_id,
+                user_id=user_id,
+                metadata=metadata,
+                tags=tags,
+                attributes=attributes,
+                parent_span_context=parent_span_context,
+            )
+            if span_name != "conversation":
+                start_child_span(root, span_name, tags=tags)
+            return root
+
+        if root_scope is ObservabilityRootScope.TURN:
+            self._observability_turn_start = start_root
+            return
+        self._observability_root_span = start_root()
+
+    def _open_observability_turn(self, user_input: str | None) -> bool:
+        """Start the root span of a turn, if the scope is ``TURN`` and none is open.
+
+        Returns whether this call opened the turn.
+        """
+        start_turn = self._observability_turn_start
+        if start_turn is None or self._span_ended:
+            return False
+        with self._observability_turn_lock:
+            if self._observability_root_span is not None:
+                return False
+            root = start_turn()
+            if root is None:
+                return False
+            if user_input:
+                root.set_input(user_input)
+            self._observability_turn_first_event = self._count_events()
+            self._observability_root_span = root
+            return True
+
+    def _close_observability_turn(self) -> None:
+        """End the open turn, with the agent's reply in this turn as its output."""
+        if self._observability_turn_start is None:
+            return
+        with self._observability_turn_lock:
+            root = self._observability_root_span
+            self._observability_root_span = None
+        if root is None:
+            return
+        reply = self._turn_reply()
+        if reply:
+            root.set_output(reply)
+        end_root_span(root)
+
+    def _count_events(self) -> int:
+        try:
+            return len(self.state.events)
+        except Exception:
+            return 0
+
+    def _turn_reply(self) -> str:
+        # Lazy: response_utils imports the finish tool, which imports this module.
+        from openhands.sdk.conversation.response_utils import (
+            get_agent_final_response,
+        )
+
+        try:
+            events = self.state.events[self._observability_turn_first_event :]
+            return get_agent_final_response(events)
+        except Exception:
+            return ""
 
     def _end_observability_span(self) -> None:
         """End the observability span if it hasn't been ended already."""
         if self._span_ended:
             return
-        if self._observability_root_span is not None:
-            end_root_span(self._observability_root_span)
-        self._observability_root_span = None
         self._span_ended = True
+        with self._observability_turn_lock:
+            root = self._observability_root_span
+            self._observability_root_span = None
+        if root is not None:
+            end_root_span(root)
 
     @property
     @abstractmethod

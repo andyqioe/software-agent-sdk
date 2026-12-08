@@ -19,7 +19,8 @@ import inspect
 import json
 import sys
 from collections.abc import Callable, Iterator, Mapping
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.utils import get_env
@@ -56,6 +57,38 @@ _OBSERVABILITY_PARENT_CONTEXT_ENV: Final[str] = (
     "OPENHANDS_OBSERVABILITY_PARENT_SPAN_CONTEXT"
 )
 _LAMINAR_PARENT_CONTEXT_ENV: Final[str] = "LMNR_SPAN_CONTEXT"
+_OBSERVABILITY_ROOT_SCOPE_ENV: Final[str] = "OPENHANDS_OBSERVABILITY_ROOT_SCOPE"
+_SPAN_INPUT_ATTRIBUTE: Final[str] = "lmnr.span.input"
+_SPAN_OUTPUT_ATTRIBUTE: Final[str] = "lmnr.span.output"
+
+
+class ObservabilityRootScope(StrEnum):
+    """How much of a conversation one root span (one trace) covers."""
+
+    CONVERSATION = "conversation"
+    """One trace for the whole conversation, ended when the conversation closes."""
+
+    TURN = "turn"
+    """One trace per turn: from the user message (or the run) until the run returns.
+
+    Each turn's root carries the conversation ID as its session, so a backend can
+    still group the turns of one conversation. Chat UIs need this scope: with
+    ``CONVERSATION`` the root of a long-lived conversation is exported only when
+    the conversation closes.
+    """
+
+
+class TurnMode(StrEnum):
+    """How a conversation entry point takes part in a ``TURN``-scoped trace."""
+
+    START = "start"
+    """Open a turn with the user message as its input. The run ends the turn."""
+
+    RUN = "run"
+    """Open a turn if none is open, and end the turn when the call returns."""
+
+    JOIN = "join"
+    """Join the open turn, or give the call a turn of its own."""
 
 
 def _is_trace_metadata_value(value: Any) -> bool:
@@ -115,6 +148,23 @@ def observability_parent_span_context_from_env() -> str | None:
 def default_observability_span_name_from_env() -> str | None:
     """Return the default conversation child span name from generic env."""
     return get_env(_OBSERVABILITY_SPAN_NAME_ENV)
+
+
+def observability_root_scope_from_env() -> ObservabilityRootScope:
+    """Return the root span scope from generic env (default: one per conversation)."""
+    raw_scope = get_env(_OBSERVABILITY_ROOT_SCOPE_ENV)
+    if not raw_scope:
+        return ObservabilityRootScope.CONVERSATION
+    try:
+        return ObservabilityRootScope(raw_scope.strip().lower())
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid %s=%r; expected one of %s",
+            _OBSERVABILITY_ROOT_SCOPE_ENV,
+            raw_scope,
+            ", ".join(scope.value for scope in ObservabilityRootScope),
+        )
+        return ObservabilityRootScope.CONVERSATION
 
 
 def observability_tags_from_env() -> list[str]:
@@ -327,6 +377,67 @@ def observe[**P, R](
     return decorator
 
 
+class _TurnOwner(Protocol):
+    def _open_observability_turn(self, user_input: str | None) -> bool: ...
+
+    def _close_observability_turn(self) -> None: ...
+
+
+def observability_turn[**P, R](
+    mode: TurnMode,
+    *,
+    user_input: Callable[..., str | None] | None = None,
+) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Make a conversation method a boundary of a ``TURN``-scoped trace.
+
+    Apply it above ``@observe``: the turn's root span must exist before
+    ``observe`` re-attaches the owner's root span to the call. The owner is the
+    first argument. With the ``CONVERSATION`` scope the owner ignores the calls,
+    so the decorated method behaves as before.
+
+    Args:
+        mode: How the method takes part in the turn.
+        user_input: Builds the turn input from the method's arguments, after the
+            owner. Only ``TurnMode.START`` uses it.
+    """
+
+    def decorator(func: Callable[P, R]) -> Callable[P, R]:
+        def open_turn(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+            owner = cast(_TurnOwner, args[0])
+            text = None
+            if mode is TurnMode.START and user_input is not None:
+                text = user_input(*args[1:], **kwargs)
+            return owner._open_observability_turn(text)
+
+        def close_turn(args: tuple[Any, ...], is_opened: bool) -> None:
+            if mode is TurnMode.RUN or (mode is TurnMode.JOIN and is_opened):
+                cast(_TurnOwner, args[0])._close_observability_turn()
+
+        if inspect.iscoroutinefunction(func):
+
+            @functools.wraps(func)
+            async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+                is_opened = open_turn(args, kwargs)
+                try:
+                    return await func(*args, **kwargs)
+                finally:
+                    close_turn(args, is_opened)
+
+            return async_wrapper  # type: ignore[return-value]
+
+        @functools.wraps(func)
+        def sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            is_opened = open_turn(args, kwargs)
+            try:
+                return func(*args, **kwargs)
+            finally:
+                close_turn(args, is_opened)
+
+        return sync_wrapper
+
+    return decorator
+
+
 # Keep owner first so observe can restore its conversation root span.
 def _return_tool_result(owner: object, tool_input: Any, tool_output: Any) -> Any:
     _ = owner, tool_input
@@ -453,6 +564,20 @@ class RootSpan:
                     if tags:
                         Laminar.set_span_tags(tags)
         self._ended = False
+
+    def set_input(self, value: str) -> None:
+        """Record ``value`` as the span input (Laminar's Input pane)."""
+        self._set_attribute(_SPAN_INPUT_ATTRIBUTE, json.dumps(value))
+
+    def set_output(self, value: str) -> None:
+        """Record ``value`` as the span output (Laminar's Output pane)."""
+        self._set_attribute(_SPAN_OUTPUT_ATTRIBUTE, json.dumps(value))
+
+    def _set_attribute(self, key: str, value: str) -> None:
+        try:
+            self.span.set_attribute(key, value)
+        except Exception:
+            logger.debug("Failed to set %s on the root span", key, exc_info=True)
 
     def end(self) -> None:
         if self._ended:

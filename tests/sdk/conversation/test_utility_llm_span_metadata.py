@@ -1,5 +1,6 @@
 """Utility LLM calls must be distinguishable from main-loop turns in a trace."""
 
+import inspect
 import json
 import os
 import subprocess
@@ -26,14 +27,16 @@ def _record_observe_kwargs(unbound_method: Any) -> dict[str, Any]:
         return lambda func: func
 
     with patch("lmnr.observe", recorder):
-        code = getattr(unbound_method, "__code__", None)
-        closure = getattr(unbound_method, "__closure__", None)
-        if code is not None and closure is not None:
-            freevars = dict(zip(code.co_freevars, closure, strict=False))
-            build_wrapped_cell = freevars.get("_build_wrapped")
-            if build_wrapped_cell is not None:
-                build_wrapped_cell.cell_contents(lambda: None)
+        # Decorators above ``observe`` (such as ``observability_turn``) wrap it
+        # with functools.wraps, so follow ``__wrapped__`` to observe's wrapper.
+        wrapper = unbound_method
+        while inspect.isfunction(wrapper):
+            nonlocals = inspect.getclosurevars(wrapper).nonlocals
+            build_wrapped = nonlocals.get("_build_wrapped")
+            if build_wrapped is not None:
+                build_wrapped(lambda: None)
                 return recorded
+            wrapper = getattr(wrapper, "__wrapped__", None)
 
         with patch(
             "openhands.sdk.observability.laminar.should_enable_observability",

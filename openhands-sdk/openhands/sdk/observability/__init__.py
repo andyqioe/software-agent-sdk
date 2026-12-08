@@ -1,5 +1,6 @@
 from openhands.sdk.observability.laminar import (
     OPERATION_METADATA_KEY,
+    ObservabilityRootScope,
     init_laminar_for_external,
     maybe_init_laminar,
     observe,
@@ -8,6 +9,7 @@ from openhands.sdk.observability.laminar import (
 
 __all__ = [
     "OPERATION_METADATA_KEY",
+    "ObservabilityRootScope",
     "init_laminar_for_external",
     "maybe_init_laminar",
     "observe",

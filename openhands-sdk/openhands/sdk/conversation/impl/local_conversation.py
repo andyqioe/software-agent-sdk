@@ -108,6 +108,9 @@ from openhands.sdk.mcp.utils import (
 )
 from openhands.sdk.observability.laminar import (
     OPERATION_METADATA_KEY,
+    TurnMode,
+    observability_root_scope_from_env,
+    observability_turn,
     observe,
     record_tool_result,
 )
@@ -208,6 +211,14 @@ def _is_acp_prompt_message(event: Event) -> TypeGuard[MessageEvent]:
         part.startswith(ACP_STOP_HOOK_FEEDBACK_PREFIX)
         for part in content_to_str(event.llm_message.content)
     )
+
+
+def _turn_input(message: str | Message, sender: str | None = None) -> str:
+    """Return the text of a user message, as the input of its trace turn."""
+    _ = sender
+    if isinstance(message, str):
+        return message
+    return "".join(content_to_str(message.content))
 
 
 def _copy_event_for_fork(event: Event, source: EventLog) -> Event:
@@ -690,6 +701,7 @@ class LocalConversation(BaseConversation):
             tags=observability_tags,
             conversation_tags=tags,
             parent_span_context=observability_parent_span_context,
+            root_scope=observability_root_scope_from_env(),
         )
         self.delete_on_close = delete_on_close
 
@@ -2484,6 +2496,7 @@ class LocalConversation(BaseConversation):
         self._state.agent = new_agent
         return new_agent
 
+    @observability_turn(TurnMode.START, user_input=_turn_input)
     @observe(name="conversation.send_message")
     def send_message(self, message: str | Message, sender: str | None = None) -> None:
         """Send a message to the agent.
@@ -2694,6 +2707,7 @@ class LocalConversation(BaseConversation):
             state._save_depth = save_depth
             self._step_holds_state_lock = held_flag
 
+    @observability_turn(TurnMode.RUN)
     @observe(name="conversation.run")
     def run(self) -> None:
         """Runs the conversation until the agent finishes.
@@ -2901,6 +2915,7 @@ class LocalConversation(BaseConversation):
         finally:
             self._cancel_token = None
 
+    @observability_turn(TurnMode.RUN)
     @observe(name="conversation.arun")
     async def arun(self) -> None:
         """Async variant of :meth:`run`.
@@ -3704,6 +3719,7 @@ class LocalConversation(BaseConversation):
         self._cleanup_complete = True
         atexit.unregister(self.close)
 
+    @observability_turn(TurnMode.JOIN)
     @observe(
         name="conversation.ask_agent",
         metadata={OPERATION_METADATA_KEY: "ask_agent"},
@@ -3791,6 +3807,7 @@ class LocalConversation(BaseConversation):
 
         raise Exception("Failed to generate summary")
 
+    @observability_turn(TurnMode.JOIN)
     @observe(
         name="conversation.generate_title",
         ignore_inputs=["llm"],
