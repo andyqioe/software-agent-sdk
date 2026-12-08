@@ -23,6 +23,7 @@ from openhands.sdk.observability.laminar import (
     default_observability_span_name_from_env,
     end_root_span,
     merge_observability_metadata,
+    merge_observability_tags,
     observability_parent_span_context_from_env,
     should_enable_observability,
     start_child_span,
@@ -213,6 +214,7 @@ class BaseConversation(ABC):
             span_name = default_span_name
 
         metadata = merge_observability_metadata(metadata)
+        tags = merge_observability_tags(tags) or None
         attributes: dict[str, TraceMetadataValue] = dict(metadata)
         tag_attributes = _conversation_tag_attributes(conversation_tags)
         if tag_attributes:

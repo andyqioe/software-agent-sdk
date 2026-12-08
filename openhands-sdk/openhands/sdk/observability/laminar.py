@@ -18,7 +18,7 @@ import functools
 import inspect
 import json
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
@@ -173,6 +173,11 @@ def observability_tags_from_env() -> list[str]:
     if not raw_tags:
         return []
     return [tag.strip() for tag in raw_tags.split(",") if tag.strip()]
+
+
+def merge_observability_tags(tags: Iterable[str] | None) -> list[str]:
+    """Merge generic env tags with caller-supplied tags, without duplicates."""
+    return list(dict.fromkeys([*observability_tags_from_env(), *(tags or [])]))
 
 
 def observability_headers_from_env() -> dict[str, str]:

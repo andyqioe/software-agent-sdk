@@ -13,11 +13,14 @@ from typing import Any
 
 SESSION_ATTRIBUTE = "lmnr.association.properties.session_id"
 USER_ATTRIBUTE = "lmnr.association.properties.user_id"
+TAGS_ATTRIBUTE = "lmnr.association.properties.tags"
 
 
 def _probe_spans(root_scope: str) -> dict[str, Any]:
     """Run a sync turn, an async turn and an out-of-turn question; return spans."""
     os.environ["LMNR_PROJECT_API_KEY"] = "test-key"
+    # A host process (such as an agent server) tags every conversation it runs.
+    os.environ["OPENHANDS_OBSERVABILITY_TAGS"] = "harness,chat"
     if root_scope:
         os.environ["OPENHANDS_OBSERVABILITY_ROOT_SCOPE"] = root_scope
 
@@ -137,6 +140,7 @@ def test_turn_scope_gives_each_turn_its_own_trace() -> None:
         assert root["parent"] is None
         assert root["attributes"][SESSION_ATTRIBUTE] == result["conversation_id"]
         assert root["attributes"][USER_ATTRIBUTE] == "user-1"
+        assert sorted(root["attributes"][TAGS_ATTRIBUTE]) == ["chat", "harness"]
 
     first, second, question = sorted(
         roots, key=lambda root: root["attributes"].get("lmnr.span.input", "~")
@@ -173,6 +177,7 @@ def test_default_scope_keeps_one_trace_per_conversation() -> None:
 
     assert len(roots) == 1
     assert "lmnr.span.input" not in roots[0]["attributes"]
+    assert sorted(roots[0]["attributes"][TAGS_ATTRIBUTE]) == ["chat", "harness"]
     assert {span["trace_id"] for span in spans} == {roots[0]["trace_id"]}
 
 
