@@ -12,7 +12,7 @@ import json
 import time
 from pathlib import Path
 
-from sdk_verify import emit, make_llm, run_paths
+from sdk_verify import emit, is_alive, make_llm, run_paths
 
 from openhands.sdk import Agent, Conversation, Tool
 from openhands.sdk.event import (
@@ -136,14 +136,7 @@ conversation.close()
 
 
 def alive(pid: str | None) -> bool | None:
-    if pid is None:
-        return None
-    # A killed process that nobody reaped yet is a zombie: not alive.
-    try:
-        status = Path(f"/proc/{int(pid)}/status").read_text()
-    except OSError:
-        return False
-    return "State:\tZ" not in status
+    return None if pid is None else is_alive(int(pid))
 
 
 # Reload the saved events from disk, as a later program would.
@@ -219,7 +212,9 @@ emit(
             "-", ""
         )
         == conversation_id.replace("-", ""),
-        "cwd_is_workspace": env.get("PWD") == str(workspace),
+        # macOS reports the real path of a temporary directory: /private/var.
+        "cwd_is_workspace": "PWD" in env
+        and Path(env["PWD"]).resolve() == workspace.resolve(),
         # PostToolUse
         "post_tools": [p.get("tool_name") for p in post_inputs],
         "post_has_tool_response": all(p.get("tool_response") for p in post_inputs),

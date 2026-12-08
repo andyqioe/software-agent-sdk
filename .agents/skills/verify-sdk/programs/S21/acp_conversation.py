@@ -28,7 +28,7 @@ import sys
 import time
 from pathlib import Path
 
-from sdk_verify import emit, run_paths
+from sdk_verify import emit, is_alive, run_paths
 
 from openhands.sdk import Conversation, ImageContent, Message, TextContent
 from openhands.sdk.agent import ACPAgent
@@ -73,18 +73,6 @@ def journal(kind: str | None = None) -> list[dict]:
         json.loads(line) for line in JOURNAL.read_text().splitlines() if line.strip()
     ]
     return [r for r in rows if kind is None or r["kind"] == kind]
-
-
-def pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    # A zombie still answers kill(0); read its state.
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
-    except OSError:
-        return False
 
 
 def tool_events(conversation) -> list[ACPToolCallEvent]:
@@ -227,10 +215,10 @@ if mode == "turn":
         [e.model_dump(mode="json") for e in conversation.state.events]
     )
     pid = start["pid"]
-    alive_before_close = pid_alive(pid)
+    alive_before_close = is_alive(pid)
     conversation.agent.close()
     time.sleep(0.5)
-    alive_after_close = pid_alive(pid)
+    alive_after_close = is_alive(pid)
     try:
         conversation.agent.close()
         second_close = "ok"
@@ -542,7 +530,7 @@ elif mode == "errors":
         agent_alive = [r["pid"] for r in journal("start")]
         conversation.agent.close()
         conversation.close()
-        cases[name]["leftover_processes"] = sum(pid_alive(p) for p in agent_alive)
+        cases[name]["leftover_processes"] = sum(is_alive(p) for p in agent_alive)
 
     init_case(
         "auth_required", ACPAgent(acp_command=FAKE), {"FAKE_ACP_REQUIRE_KEY": "1"}
@@ -808,7 +796,7 @@ elif mode == "discovery":
     )
     result["missing_binary"] = d.model_dump(mode="json").get("error")
     result["probe_dirs_left"] = sorted(p.name for p in work.iterdir() if p.is_dir())
-    result["leftover_processes"] = sum(pid_alive(r["pid"]) for r in journal("start"))
+    result["leftover_processes"] = sum(is_alive(r["pid"]) for r in journal("start"))
     # Settings: a custom server needs its command; a known one gets a default.
     try:
         ACPAgentSettings(acp_server="custom").resolve_acp_command()
@@ -856,7 +844,7 @@ elif mode == "close":
             "leader_own_group": start["pgid"] == leader,
             "leader_group_is_programs": start["pgid"] == program_pgid,
             "child_in_leader_group": os.getpgid(child) == start["pgid"],
-            "alive_before": [pid_alive(leader), pid_alive(child)],
+            "alive_before": [is_alive(leader), is_alive(child)],
         }
         t0 = time.monotonic()
         if how == "agent":
@@ -864,14 +852,14 @@ elif mode == "close":
         conversation.close()
         facts["close_seconds"] = round(time.monotonic() - t0, 2)
         time.sleep(0.5)
-        facts["alive_after"] = [pid_alive(leader), pid_alive(child)]
+        facts["alive_after"] = [is_alive(leader), is_alive(child)]
         return facts
 
     result["agent_close"] = close_case("agent")
     result["conversation_close"] = close_case("conversation")
     result["program_survived"] = True
     for pid in started:  # do not leave a helper behind whatever happened
-        if pid_alive(pid):
+        if is_alive(pid):
             os.kill(pid, signal.SIGKILL)
 
 emit(result)

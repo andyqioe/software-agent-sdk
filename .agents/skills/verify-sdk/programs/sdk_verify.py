@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,30 @@ def model_spec(name: str) -> dict[str, str] | None:
         if name in PROXY_MODELS and base_url and os.environ.get(key_env):
             return {"model": PROXY_MODELS[name], "env": key_env, "base_url": base_url}
     return spec
+
+
+def is_alive(pid: int) -> bool:
+    """Return whether the process runs.
+
+    A killed process that nobody reaped yet is a zombie, which does not run.
+    """
+    state = _read_state(pid)
+    return bool(state) and not state.startswith("Z")
+
+
+def _read_state(pid: int) -> str:
+    """Return the state of a process (``Z`` for a zombie), or "" when it is gone.
+
+    Linux has /proc; macOS has only ps.
+    """
+    if not Path("/proc").is_dir():
+        return subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return ""
 
 
 def emit(result: dict[str, Any]) -> None:
