@@ -188,6 +188,9 @@ def finish_usage(session_id: str, cost: float = 0.25) -> dict:
             "used": 1200,
             "size": 200000,
             "cost": {"amount": round(costs[session_id], 6), "currency": "USD"},
+            # claude-agent-acp names the model that answered here, because a
+            # usage update has no model field.
+            "_meta": {"_claude/model": f"fake-{models.get(session_id, 'm1')}-1201"},
         },
     )
     return {

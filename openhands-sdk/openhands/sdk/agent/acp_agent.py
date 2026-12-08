@@ -110,7 +110,7 @@ from openhands.sdk.agent.acp_file_credentials import (
 )
 from openhands.sdk.agent.acp_models import ACPEffortOption, ACPModelInfo
 from openhands.sdk.agent.acp_skills import render_skill_catalog, write_skill_files
-from openhands.sdk.agent.acp_tracing import ACPTurnTrace
+from openhands.sdk.agent.acp_tracing import ACPTurnTrace, TurnUsage
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import StreamContext
 from openhands.sdk.context import AgentContext
@@ -289,6 +289,9 @@ class _PromptDrainResult(NamedTuple):
 # once ``acp_model`` is known, so logs and serialized state show the
 # actual model rather than "acp-managed".
 ACP_SENTINEL_USAGE_ID = "acp-managed"
+
+# Where claude-agent-acp names the model that answered, in a usage update.
+_CLAUDE_MODEL_META_KEY = "_claude/model"
 
 
 def _make_dummy_llm() -> LLM:
@@ -1043,6 +1046,18 @@ def _extract_token_usage(
         tc = quota.get("token_count") or {}
         return (tc.get("input_tokens", 0), tc.get("output_tokens", 0), 0, 0, 0)
     return (0, 0, 0, 0, 0)
+
+
+def _read_model(update: UsageUpdate | None) -> str | None:
+    """Return the model that answered, when the usage update names it.
+
+    ACP's usage update has no model field, so claude-agent-acp puts the model
+    in ``_meta``. Other servers do not name it.
+    """
+    if update is None or not update.field_meta:
+        return None
+    model = update.field_meta.get(_CLAUDE_MODEL_META_KEY)
+    return model if isinstance(model, str) and model else None
 
 
 def _estimate_cost_from_tokens(
@@ -2251,7 +2266,7 @@ class ACPAgent(AgentBase):
         session_id: str,
         elapsed: float | None = None,
         usage_update: UsageUpdate | None = None,
-    ) -> None:
+    ) -> TurnUsage:
         """Record cost, token usage, latency, and notify stats callback once.
 
         Args:
@@ -2259,6 +2274,9 @@ class ACPAgent(AgentBase):
             session_id: Session identifier used as the response_id for metrics.
             elapsed: Wall-clock seconds for this prompt round-trip (optional).
             usage_update: The synchronized ACP UsageUpdate for this turn, if any.
+
+        Returns:
+            What the turn used, as recorded, for the turn's span.
         """
         # The conversation's session for the sentinel LLM: its registry opened
         # it, so this resolves on the portal thread as well as on the caller's.
@@ -2269,12 +2287,17 @@ class ACPAgent(AgentBase):
         # claude-agent-acp, codex-acp: report cost via UsageUpdate notification
         # gemini-cli: does not send UsageUpdate (cost derived from tokens below)
         cost_recorded = False
+        # Stays None when the server's cumulative cost went down: the turn's
+        # own cost is then unknown.
+        turn_cost: float | None = None
         if usage_update is not None and usage_update.cost is not None:
             last_cost = self._client._last_cost_by_session.get(session_id, 0.0)
             delta = usage_update.cost.amount - last_cost
             if delta > 0:
                 metrics.add_cost(delta)
                 cost_recorded = True
+            if delta >= 0:
+                turn_cost = delta
             self._client._last_cost_by_session[session_id] = usage_update.cost.amount
             self._client._last_cost = usage_update.cost.amount
 
@@ -2305,6 +2328,7 @@ class ACPAgent(AgentBase):
             )
             if cost > 0:
                 metrics.add_cost(cost)
+                turn_cost = cost
 
         if not cost_recorded and not input_tokens and not output_tokens:
             # gemini-cli currently returns response.usage=None and
@@ -2319,6 +2343,14 @@ class ACPAgent(AgentBase):
             metrics.add_response_latency(elapsed, session_id)
 
         session.telemetry.notify_stats_update()
+        return TurnUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            cost_usd=turn_cost,
+            model=_read_model(usage_update),
+        )
 
     # -- Capability helpers ------------------------------------------------
 
@@ -4078,7 +4110,7 @@ class ACPAgent(AgentBase):
 
         session_id = self._session_id or ""
         usage_update = self._client.pop_turn_usage_update(session_id)
-        self._record_usage(
+        usage = self._record_usage(
             response,
             session_id,
             elapsed=elapsed,
@@ -4110,6 +4142,7 @@ class ACPAgent(AgentBase):
             mask("".join(self._client.accumulated_text)) or response_text,
             mask("".join(self._client.accumulated_thoughts)),
             self._client.accumulated_tool_calls,
+            usage,
         )
 
         # ACP step() boundaries are full remote assistant turns, not

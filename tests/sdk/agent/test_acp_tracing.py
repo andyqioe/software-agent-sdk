@@ -16,6 +16,7 @@ from openhands.sdk.agent.acp_tracing import (
     AGENT_KIND_METADATA_KEY,
     TURN_SPAN_NAME,
     ACPTurnTrace,
+    TurnUsage,
 )
 
 
@@ -136,6 +137,87 @@ def test_turn_emits_an_llm_span_whose_output_is_an_assistant_message(exported):
     assert call["id"] == "call_1"
     assert call["function"]["name"] == "read"
     assert json.loads(call["function"]["arguments"]) == {"path": "call_1.py"}
+
+
+def test_turn_span_records_the_model_usage_and_cost(exported):
+    """A trace consumer prices and counts an ACP turn from the attributes of a
+    native LLM span. ACP counts cached tokens apart from the input tokens, but
+    ``gen_ai.usage.input_tokens`` includes them."""
+    trace = ACPTurnTrace(acp_server="claude-code", model_id="opus")
+    trace.start_turn("go")
+    usage = TurnUsage(
+        input_tokens=100,
+        output_tokens=50,
+        cache_read_tokens=10,
+        cache_write_tokens=5,
+        cost_usd=0.25,
+        model="claude-opus-4-7",
+    )
+    trace.finish_turn("done", "", [], usage)
+
+    (llm,) = _by_type(exported(), "LLM")
+    attributes = llm.attributes or {}
+    assert attributes["gen_ai.request.model"] == "opus"
+    assert attributes["gen_ai.response.model"] == "claude-opus-4-7"
+    assert attributes["gen_ai.usage.input_tokens"] == 115
+    assert attributes["gen_ai.usage.output_tokens"] == 50
+    assert attributes["gen_ai.usage.cache_read_input_tokens"] == 10
+    assert attributes["gen_ai.usage.cache_creation_input_tokens"] == 5
+    assert attributes["gen_ai.usage.cost"] == pytest.approx(0.25)
+
+
+def test_turn_span_records_no_usage_the_server_did_not_report(exported):
+    """Zero tokens and an unknown cost would read as a free turn."""
+    trace = ACPTurnTrace(acp_server="gemini-cli", model_id=None)
+    trace.start_turn("go")
+    trace.finish_turn("done", "", [], TurnUsage())
+
+    (llm,) = _by_type(exported(), "LLM")
+    assert not [key for key in llm.attributes or {} if key.startswith("gen_ai.")]
+
+
+def test_tool_span_takes_the_title_and_input_of_the_last_update(exported):
+    """claude-agent-acp opens a shell call as "Terminal" with an empty input,
+    and sends the command in a later update."""
+    trace = ACPTurnTrace(acp_server="claude-code", model_id=None)
+    trace.start_turn("go")
+    trace.tool_started(
+        _tool_entry("call_1", title="Terminal", raw_input={}, status="pending")
+    )
+    final = _tool_entry("call_1", title="npm test", raw_input={"command": "npm test"})
+    trace.tool_finished(final)
+    trace.finish_turn("done", "", [final])
+
+    (tool,) = _by_type(exported(), "TOOL")
+    assert tool.name == "npm test"
+    recorded = json.loads((tool.attributes or {})["lmnr.span.input"])
+    assert recorded == {"command": "npm test"}
+
+
+def test_tool_span_name_is_one_short_line(exported):
+    """A shell call is titled with its whole command, which can be a script."""
+    trace = ACPTurnTrace(acp_server="claude-code", model_id=None)
+    trace.start_turn("go")
+    entry = _tool_entry("call_1", title="cd app &&\n  npm test" + " -v" * 100)
+    trace.tool_started(entry)
+    trace.tool_finished(entry)
+    trace.finish_turn("done", "", [entry])
+
+    (tool,) = _by_type(exported(), "TOOL")
+    assert tool.name.startswith("cd app && npm test -v")
+    assert len(tool.name) <= 120
+
+
+def test_tool_span_keeps_its_input_when_the_turn_is_abandoned(exported):
+    trace = ACPTurnTrace(acp_server="claude-code", model_id=None)
+    trace.start_turn("go")
+    trace.tool_started(_tool_entry("call_1", status="in_progress"))
+    trace.abandon()
+
+    (tool,) = _by_type(exported(), "TOOL")
+    assert tool.name == "Read call_1.py"
+    recorded = json.loads((tool.attributes or {})["lmnr.span.input"])
+    assert recorded == {"path": "call_1.py"}
 
 
 def test_tool_span_carries_output_and_correlating_call_id(exported):

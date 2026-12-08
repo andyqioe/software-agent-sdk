@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from openhands.sdk.agent.acp_contracts import is_model_dumpable
@@ -21,6 +22,7 @@ from openhands.sdk.observability.laminar import should_enable_observability
 
 if TYPE_CHECKING:
     from lmnr.sdk.types import LaminarSpanContext
+    from opentelemetry.util.types import AttributeValue
 
 logger = get_logger(__name__)
 
@@ -32,6 +34,39 @@ ACP_SERVER_METADATA_KEY = "acp_server"
 ACP_MODEL_METADATA_KEY = "acp_model"
 
 TURN_SPAN_NAME = "acp.completion"
+
+#: A tool span's name is the title of its call, which for a shell call is the
+#: whole command.
+_NAME_LIMIT = 120
+
+
+@dataclass(frozen=True)
+class TurnUsage:
+    """What one ACP turn used, as its ACP server reported it.
+
+    ACP counts cached tokens apart from the input tokens: its ``total_tokens``
+    is the sum of all four counts.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    #: What the SDK billed the turn, or ``None`` when it does not know.
+    cost_usd: float | None = None
+    #: The model that answered, when the server names it.
+    model: str | None = None
+
+    @property
+    def has_tokens(self) -> bool:
+        return any(
+            (
+                self.input_tokens,
+                self.output_tokens,
+                self.cache_read_tokens,
+                self.cache_write_tokens,
+            )
+        )
 
 
 def _truncate(value: Any, limit: int = 100_000) -> Any:
@@ -79,6 +114,10 @@ class ACPTurnTrace:
             self._metadata[ACP_SERVER_METADATA_KEY] = acp_server
         if model_id:
             self._metadata[ACP_MODEL_METADATA_KEY] = model_id
+        # The model that the turn asks for, which can be an alias such as "opus".
+        self._request_attributes: dict[str, AttributeValue] = (
+            {"gen_ai.request.model": model_id} if model_id else {}
+        )
         self._turn_span: Any = None
         self._turn_context: LaminarSpanContext | None = None
         self._tool_spans: dict[str, Any] = {}
@@ -101,6 +140,7 @@ class ACPTurnTrace:
                     input=_truncate(_mask_prompt(prompt, self._mask)),
                     span_type="LLM",
                     metadata=dict(self._metadata),
+                    attributes=self._request_attributes,
                 )
                 self._turn_span = span
                 self._turn_context = Laminar.get_laminar_span_context(span)
@@ -125,9 +165,7 @@ class ACPTurnTrace:
                 if call_id in self._tool_spans or self._turn_span is None:
                     return
                 self._tool_spans[call_id] = Laminar.start_span(
-                    name=str(
-                        entry.get("title") or entry.get("tool_kind") or "acp_tool"
-                    ),
+                    name=_name_span(entry),
                     input=_truncate(_tool_input(entry)),
                     span_type="TOOL",
                     parent_span_context=self._turn_context,
@@ -148,8 +186,9 @@ class ACPTurnTrace:
         text: str,
         thoughts: str,
         tool_calls: list[dict[str, Any]],
+        usage: TurnUsage | None = None,
     ) -> None:
-        """Set the turn's assistant message and close every span it opened."""
+        """Set the turn's reply and usage, and close every span it opened."""
         with self._lock:
             open_spans = list(self._tool_spans.items())
             self._tool_spans.clear()
@@ -166,6 +205,8 @@ class ACPTurnTrace:
             span.set_output([_assistant_message(text, thoughts, tool_calls)])
         except Exception:
             logger.debug("ACP turn span output could not be set", exc_info=True)
+        if usage is not None:
+            _annotate_usage(span, usage)
         try:
             span.end()
         except Exception:
@@ -188,6 +229,8 @@ class ACPTurnTrace:
 
     @staticmethod
     def _close_tool_span(span: Any, entry: dict[str, Any]) -> None:
+        if entry:
+            _describe_call(span, entry)
         try:
             output = entry.get("raw_output")
             if output is None:
@@ -199,6 +242,53 @@ class ACPTurnTrace:
             span.end()
         except Exception:
             logger.debug("ACP tool span could not be ended", exc_info=True)
+
+
+def _annotate_usage(span: Any, usage: TurnUsage) -> None:
+    """Put the turn's model, tokens and cost where a native LLM span has them.
+
+    The OpenTelemetry GenAI conventions count cached tokens in the input
+    tokens, so the input count here is ACP's input plus both cache counts.
+    Nothing is recorded that the server did not report.
+    """
+    attributes: dict[str, Any] = {
+        "gen_ai.response.model": usage.model,
+        "gen_ai.usage.cost": usage.cost_usd,
+    }
+    if usage.has_tokens:
+        attributes |= {
+            "gen_ai.usage.input_tokens": usage.input_tokens
+            + usage.cache_read_tokens
+            + usage.cache_write_tokens,
+            "gen_ai.usage.output_tokens": usage.output_tokens,
+            "gen_ai.usage.cache_read_input_tokens": usage.cache_read_tokens,
+            "gen_ai.usage.cache_creation_input_tokens": usage.cache_write_tokens,
+        }
+    reported = {key: value for key, value in attributes.items() if value is not None}
+    try:
+        span.set_attributes(reported)
+    except Exception:
+        logger.debug("ACP turn span usage could not be set", exc_info=True)
+
+
+def _describe_call(span: Any, entry: dict[str, Any]) -> None:
+    """Give a tool span the last title and input that the server sent.
+
+    A server can open a call before it knows the input: claude-agent-acp opens
+    a shell call as "Terminal" with an empty input, and sends the command in a
+    later update.
+    """
+    try:
+        span.update_name(_name_span(entry))
+        span.set_input(_truncate(_tool_input(entry)))
+    except Exception:
+        logger.debug("ACP tool span could not be described", exc_info=True)
+
+
+def _name_span(entry: dict[str, Any]) -> str:
+    """Name a tool span after the title of its call, on one short line."""
+    title = " ".join(str(entry.get("title") or "").split())
+    return title[:_NAME_LIMIT] or str(entry.get("tool_kind") or "acp_tool")
 
 
 def _mask_prompt(prompt: Any, mask: Callable[[str], str] | None) -> Any:

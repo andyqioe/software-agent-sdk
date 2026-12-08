@@ -79,6 +79,18 @@ emit(
         if turn
         else None,
         "turn_acp_model": turn["attributes"].get(META + "acp_model") if turn else None,
+        # The model, tokens and cost, where a native LLM span has them.
+        **{
+            field: turn["attributes"].get(key) if turn else None
+            for field, key in (
+                ("turn_request_model", "gen_ai.request.model"),
+                ("turn_response_model", "gen_ai.response.model"),
+                ("turn_input_tokens", "gen_ai.usage.input_tokens"),
+                ("turn_output_tokens", "gen_ai.usage.output_tokens"),
+                ("turn_cache_read_tokens", "gen_ai.usage.cache_read_input_tokens"),
+                ("turn_cost", "gen_ai.usage.cost"),
+            )
+        },
         "turn_under_conversation": bool(turn)
         and "conversation" in ancestors(spans, turn),
         "turn_output_has_reply": bool(turn)

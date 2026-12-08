@@ -64,6 +64,7 @@ from openhands.sdk.agent.acp_file_credentials import (
     codex_auth_file,
 )
 from openhands.sdk.agent.acp_models import ACPModelInfo
+from openhands.sdk.agent.acp_tracing import ACPTurnTrace, TurnUsage
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import (
     StreamAborted,
@@ -3795,7 +3796,9 @@ class TestACPAgentTelemetry:
         assert llms[0] is agent.llm
         assert llms[0].model == "acp-managed"
 
-    def _make_step_fixtures(self, tmp_path, agent=None, usage=None, cost=None):
+    def _make_step_fixtures(
+        self, tmp_path, agent=None, usage=None, cost=None, update_meta=None
+    ):
         """Set up agent + client + executor for step() telemetry tests."""
         if agent is None:
             agent = _make_agent()
@@ -3827,6 +3830,7 @@ class TestACPAgentTelemetry:
                 mock_update.cost = MagicMock()
                 mock_update.cost.amount = cost[0]
                 mock_update.size = cost[1]
+                mock_update.field_meta = update_meta
                 mock_client._turn_usage_updates["test-session"] = mock_update
                 mock_client._context_window_by_session["test-session"] = cost[1]
                 mock_client._context_window = cost[1]
@@ -3863,6 +3867,48 @@ class TestACPAgentTelemetry:
         assert usage.cache_write_tokens == 5
         assert usage.reasoning_tokens == 20
         assert usage.context_window == 200000
+
+    @staticmethod
+    def _capture_usage(agent, conversation) -> list[TurnUsage]:
+        """Run one step and return the usage that each finished turn span got."""
+        captured: list[TurnUsage] = []
+
+        def capture(_trace, _text, _thoughts, _tool_calls, usage: TurnUsage):
+            captured.append(usage)
+
+        with patch.object(ACPTurnTrace, "finish_turn", capture):
+            agent.step(conversation, on_event=lambda _: None)
+        return captured
+
+    def test_step_gives_the_turn_span_the_usage_it_records(self, tmp_path):
+        """The turn span carries the tokens and the cost that step() records."""
+        agent, conversation = self._make_step_fixtures(
+            tmp_path,
+            usage={"input": 100, "output": 50, "cache_read": 10, "cache_write": 5},
+            cost=(0.05, 200000),
+        )
+
+        (usage,) = self._capture_usage(agent, conversation)
+        assert usage.input_tokens == 100
+        assert usage.output_tokens == 50
+        assert usage.cache_read_tokens == 10
+        assert usage.cache_write_tokens == 5
+        assert usage.cost_usd == pytest.approx(0.05)
+        assert usage.model is None
+
+    def test_step_names_the_model_that_claude_code_reports(self, tmp_path):
+        """ACP's usage update has no model field, so claude-agent-acp names the
+        model that answered in ``_meta``."""
+        agent, conversation = self._make_step_fixtures(
+            tmp_path,
+            usage={"input": 100, "output": 50},
+            cost=(0.05, 200000),
+            update_meta={"_claude/model": "claude-opus-4-7"},
+        )
+
+        captured = self._capture_usage(agent, conversation)
+
+        assert [usage.model for usage in captured] == ["claude-opus-4-7"]
 
     def test_step_handles_no_usage(self, tmp_path):
         """step() handles PromptResponse with no usage gracefully."""
@@ -4980,6 +5026,7 @@ class TestACPAgentAskAgent:
             update.cost = MagicMock()
             update.cost.amount = 0.05
             update.size = 150000
+            update.field_meta = None
             await client.session_update("fork-session-usage", update)
             return mock_prompt_response
 
