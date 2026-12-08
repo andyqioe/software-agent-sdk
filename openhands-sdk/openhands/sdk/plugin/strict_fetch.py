@@ -27,7 +27,7 @@ from openhands.sdk.plugin.paths import get_pinned_plugin_cache_path
 from openhands.sdk.plugin.plugin import Plugin
 from openhands.sdk.secret import SecretSource, SecretValue
 from openhands.sdk.skills.utils import expand_variable_references
-from openhands.sdk.utils.path import resolves_within
+from openhands.sdk.utils.path import ignore_sockets, resolves_within
 from openhands.sdk.utils.redact import (
     redact_url_credentials,
     redact_url_credentials_in_text,
@@ -308,7 +308,7 @@ def _copy_local_source(url: str, repo_path: str | None, work_dir: Path | None) -
     if work_dir is None:
         return plugin_root
     destination = work_dir / "local-plugin"
-    shutil.copytree(plugin_root, destination, symlinks=True)
+    shutil.copytree(plugin_root, destination, symlinks=True, ignore=ignore_sockets)
     return destination
 
 

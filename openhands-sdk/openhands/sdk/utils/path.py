@@ -59,6 +59,16 @@ def get_user_persistence_dir(default: Path | None = None) -> Path:
     return Path.home() / ".openhands"
 
 
+def ignore_sockets(directory: str, names: list[str]) -> set[str]:
+    """``shutil.copytree`` ignore callable that skips Unix sockets.
+
+    A socket is the endpoint of a running process, not content, and copytree
+    cannot copy one.  git's fsmonitor daemon, for example, keeps
+    ``.git/fsmonitor--daemon.ipc`` in each repository it watches.
+    """
+    return {name for name in names if Path(directory, name).is_socket()}
+
+
 def resolves_within(path: Path, root: Path) -> bool:
     """Whether ``path`` resolves inside the resolved ``root``.
 

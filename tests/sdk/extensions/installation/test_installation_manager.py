@@ -1,4 +1,5 @@
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -104,6 +105,27 @@ def test_install_from_local_path(
 
     metadata = InstallationMetadata.load_from_dir(installation_dir)
     assert mock_extension.name in metadata.extensions
+
+
+def test_install_skips_sockets(
+    manager: InstallationManager[MockExtension],
+    mock_extension_dir: Path,
+    installation_dir: Path,
+    mock_extension: MockExtension,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A socket, such as git's fsmonitor--daemon.ipc, is not content to copy."""
+    git_dir = mock_extension_dir / ".git"
+    git_dir.mkdir()
+    monkeypatch.chdir(git_dir)  # A relative path keeps the socket path short.
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind("fsmonitor--daemon.ipc")
+
+        manager.install(str(mock_extension_dir))
+
+    installed_git_dir = installation_dir / mock_extension.name / ".git"
+    assert installed_git_dir.is_dir()
+    assert not (installed_git_dir / "fsmonitor--daemon.ipc").exists()
 
 
 def test_install_records_requested_ref(

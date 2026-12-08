@@ -22,7 +22,7 @@ from openhands.sdk.extensions.installation.metadata import (
 from openhands.sdk.extensions.installation.utils import validate_extension_name
 from openhands.sdk.git.utils import extract_repo_name
 from openhands.sdk.logger import get_logger
-from openhands.sdk.utils.path import get_user_persistence_dir
+from openhands.sdk.utils.path import get_user_persistence_dir, ignore_sockets
 from openhands.sdk.utils.redact import redact_url_credentials
 
 
@@ -133,7 +133,7 @@ class InstallationManager[T: ExtensionProtocol]:
 
         logger.info(f"Installing extension '{extension.name}' to {install_path}")
         self.installation_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(fetched_path, install_path)
+        shutil.copytree(fetched_path, install_path, ignore=ignore_sockets)
 
         info = InstallationInfo.from_extension(
             extension,
