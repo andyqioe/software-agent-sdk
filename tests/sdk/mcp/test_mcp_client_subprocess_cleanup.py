@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import cast
 
@@ -54,16 +55,22 @@ def _client(client_type: type[MCPClient] = MCPClient) -> MCPClient:
 
 
 def _is_alive(pid: int) -> bool:
-    try:
-        if Path(f"/proc/{pid}/stat").read_text().split()[2] == "Z":
-            return False
-    except FileNotFoundError:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
+    state = _process_state(pid)
+    return bool(state) and not state.startswith("Z")
+
+
+def _process_state(pid: int) -> str:
+    """Return the state of a process (``Z`` for a zombie), or "" when it is gone.
+
+    Linux has /proc; macOS has only ps.
+    """
+    if not Path("/proc").is_dir():
+        return subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+    with suppress(FileNotFoundError):
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    return ""
 
 
 def _wait_until_dead(pid: int) -> None:
